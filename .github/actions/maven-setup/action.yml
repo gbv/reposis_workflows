@@ -1,6 +1,7 @@
 # .github/actions/maven-setup/action.yml
 # Composite action bundling the steps shared by all Maven workflows:
-# checkout, Maven repository caching, and JDK setup.
+# checkout, Maven repository caching, JDK setup, and provisioning of the
+# Solr archive used by the solr-runner-maven-plugin.
 #
 # 'server-id' is optional: pass it only when the calling workflow needs
 # Maven to authenticate against a server (e.g. for deploy), which requires
@@ -8,7 +9,7 @@
 # step that actually runs Maven. Build-only workflows can omit it.
 
 name: Maven Setup
-description: Checkout, cache the Maven repository, and set up the JDK.
+description: Checkout, cache the Maven repository and the Solr archive, and set up the JDK.
 
 inputs:
   java-version:
@@ -29,7 +30,9 @@ runs:
     - name: Cache Maven repository
       uses: actions/cache@v4
       with:
-        path: ~/.m2/repository
+        path: |
+          ~/.m2/repository
+          !~/.m2/repository/solr-*.tgz
         key: maven-${{ runner.os }}-${{ hashFiles('**/pom.xml') }}
         restore-keys: |
           maven-${{ runner.os }}-
@@ -42,3 +45,77 @@ runs:
         server-id: ${{ inputs.server-id != '' && inputs.server-id || 'unused' }}
         server-username: ${{ inputs.server-id != '' && 'MAVEN_USERNAME' || '' }}
         server-password: ${{ inputs.server-id != '' && 'MAVEN_PASSWORD' || '' }}
+
+    - name: Determine Solr version
+      id: solr
+      shell: bash
+      run: |
+        evaluate() {
+          mvn -B -q -N help:evaluate -Dexpression="$1" -DforceStdout 2>/dev/null || true
+        }
+        version=$(evaluate solrVersionString)
+        if [[ "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          mirror=$(evaluate solr.mirror.url)
+          if [[ "$mirror" == https://* ]]; then
+            echo "mirror=$mirror" >> "$GITHUB_OUTPUT"
+          fi
+        fi
+
+    - name: Restore Solr archive
+      id: solr-cache
+      if: steps.solr.outputs.version != ''
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.m2/repository/solr-${{ steps.solr.outputs.version }}.tgz
+        key: solr-${{ steps.solr.outputs.version }}
+
+    - name: Download Solr archive
+      if: steps.solr.outputs.version != '' && steps.solr-cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        SOLR_VERSION: ${{ steps.solr.outputs.version }}
+        SOLR_MIRROR: ${{ steps.solr.outputs.mirror }}
+      run: |
+        target="$HOME/.m2/repository/solr-$SOLR_VERSION.tgz"
+        if [[ -f "$target" ]] && gzip -t "$target" 2>/dev/null; then
+          exit 0
+        fi
+        case "$SOLR_VERSION" in
+          [1-5].* | [7-8].*) path="lucene/solr/$SOLR_VERSION/solr-$SOLR_VERSION.tgz" ;;
+          *) path="solr/solr/$SOLR_VERSION/solr-$SOLR_VERSION.tgz" ;;
+        esac
+        urls=()
+        if [[ -n "$SOLR_MIRROR" ]]; then
+          urls+=("${SOLR_MIRROR%/}/$path")
+        fi
+        urls+=("https://archive.apache.org/dist/$path")
+        mkdir -p "$(dirname "$target")"
+        for url in "${urls[@]}"; do
+          rm -f "$target" "$target.part"
+          for attempt in 1 2 3; do
+            echo "Downloading $url (attempt $attempt)"
+            status=0
+            curl -fsSL --speed-limit 10000 --speed-time 60 -C - -o "$target.part" "$url" || status=$?
+            if [[ "$status" == 0 ]]; then
+              if gzip -t "$target.part"; then
+                mv "$target.part" "$target"
+                exit 0
+              fi
+              rm -f "$target.part"
+            elif [[ "$status" == 22 ]]; then
+              break
+            fi
+            sleep $((attempt * 10))
+          done
+        done
+        rm -f "$target.part"
+        echo "::error::Could not download Solr $SOLR_VERSION"
+        exit 1
+
+    - name: Save Solr archive
+      if: steps.solr.outputs.version != '' && steps.solr-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.m2/repository/solr-${{ steps.solr.outputs.version }}.tgz
+        key: solr-${{ steps.solr.outputs.version }}
