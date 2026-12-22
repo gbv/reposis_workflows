@@ -68,13 +68,21 @@ runs:
         SOLR_MIRROR: ${{ steps.solr.outputs.mirror }}
       run: |
         target="$HOME/.m2/repository/solr-$SOLR_VERSION.tgz"
-        if [[ -f "$target" ]] && gzip -t "$target" 2>/dev/null; then
-          exit 0
-        fi
         case "$SOLR_VERSION" in
           [1-5].* | [7-8].*) path="lucene/solr/$SOLR_VERSION/solr-$SOLR_VERSION.tgz" ;;
           *) path="solr/solr/$SOLR_VERSION/solr-$SOLR_VERSION.tgz" ;;
         esac
+        checksum=$(curl -fsSL --retry 5 --retry-all-errors "https://archive.apache.org/dist/$path.sha512" | awk '{print $1}' || true)
+        if [[ ! "$checksum" =~ ^[0-9a-f]{128}$ ]]; then
+          echo "::error::Could not get SHA-512 checksum for Solr $SOLR_VERSION"
+          exit 1
+        fi
+        verify() {
+          echo "$checksum  $1" | sha512sum -c --quiet --status
+        }
+        if [[ -f "$target" ]] && verify "$target"; then
+          exit 0
+        fi
         urls=()
         if [[ -n "$SOLR_MIRROR" ]]; then
           urls+=("${SOLR_MIRROR%/}/$path")
@@ -86,15 +94,21 @@ runs:
           for attempt in 1 2 3; do
             echo "Downloading $url (attempt $attempt)"
             status=0
-            curl -fsSL --speed-limit 10000 --speed-time 60 -C - -o "$target.part" "$url" || status=$?
+            code=$(curl -fsSL -w '%{http_code}' --speed-limit 10000 --speed-time 60 -C - -o "$target.part" "$url") || status=$?
             if [[ "$status" == 0 ]]; then
-              if gzip -t "$target.part"; then
+              if verify "$target.part"; then
                 mv "$target.part" "$target"
                 exit 0
               fi
+              echo "Checksum mismatch for $url"
               rm -f "$target.part"
-            elif [[ "$status" == 22 ]]; then
               break
+            fi
+            if [[ "$code" == 404 || "$code" == 410 ]]; then
+              break
+            fi
+            if [[ "$code" == 416 ]]; then
+              rm -f "$target.part"
             fi
             sleep $((attempt * 10))
           done
