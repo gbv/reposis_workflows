@@ -55,6 +55,10 @@ runs:
           if [[ "$mirror" == https://* ]]; then
             echo "mirror=$mirror" >> "$GITHUB_OUTPUT"
           fi
+          sha512=$(evaluate solr.sha512)
+          if [[ "$sha512" =~ ^[0-9a-f]{128}$ ]]; then
+            echo "sha512=$sha512" >> "$GITHUB_OUTPUT"
+          fi
         fi
 
     - name: Restore Solr archive
@@ -72,10 +76,14 @@ runs:
       env:
         SOLR_PATH: ${{ steps.solr.outputs.path }}
         SOLR_MIRROR: ${{ steps.solr.outputs.mirror }}
+        SOLR_SHA512: ${{ steps.solr.outputs.sha512 }}
       run: |
         file="${SOLR_PATH##*/}"
         target="$HOME/.m2/repository/$file"
-        checksum=$(awk -v file="$file" '$2 == file {print $1}' "$GITHUB_ACTION_PATH/solr-checksums.txt")
+        checksum="$SOLR_SHA512"
+        if [[ -z "$checksum" ]]; then
+          checksum=$(awk -v file="$file" '$2 == file {print $1}' "$GITHUB_ACTION_PATH/solr-checksums.txt")
+        fi
         if [[ -z "$checksum" ]]; then
           checksum=$(curl -fsSL --connect-timeout 10 --max-time 20 --retry 3 --retry-max-time 30 --retry-all-errors "https://archive.apache.org/dist/$SOLR_PATH.sha512" | awk '{print $1}' || true)
         fi
