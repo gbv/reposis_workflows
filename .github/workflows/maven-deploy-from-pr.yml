@@ -166,7 +166,6 @@ jobs:
         with:
           java-version: ${{ inputs.java-version }}
           distribution: 'temurin'
-          cache: 'maven'
 
       - name: Extract deployment config
         id: deploy

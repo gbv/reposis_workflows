@@ -1,7 +1,7 @@
 # .github/actions/maven-setup/action.yml
 # Composite action bundling the steps shared by all Maven workflows:
-# checkout, Maven repository caching, JDK setup, and provisioning of the
-# Solr archive used by the solr-runner-maven-plugin.
+# checkout, JDK setup, and provisioning of the Solr archive used by the
+# solr-runner-maven-plugin.
 #
 # 'server-id' is optional: pass it only when the calling workflow needs
 # Maven to authenticate against a server (e.g. for deploy), which requires
@@ -9,7 +9,7 @@
 # step that actually runs Maven. Build-only workflows can omit it.
 
 name: Maven Setup
-description: Checkout, cache the Maven repository and the Solr archive, and set up the JDK.
+description: Checkout, set up the JDK, and provide the Solr archive.
 
 inputs:
   java-version:
@@ -26,16 +26,6 @@ runs:
     - uses: actions/checkout@v4
       with:
         persist-credentials: false
-
-    - name: Cache Maven repository
-      uses: actions/cache@v4
-      with:
-        path: |
-          ~/.m2/repository
-          !~/.m2/repository/solr-*.tgz
-        key: maven-${{ runner.os }}-${{ hashFiles('**/pom.xml') }}
-        restore-keys: |
-          maven-${{ runner.os }}-
 
     - name: Set up JDK ${{ inputs.java-version }}
       uses: actions/setup-java@v4
