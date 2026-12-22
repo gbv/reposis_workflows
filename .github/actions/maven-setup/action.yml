@@ -1,6 +1,7 @@
 # .github/actions/maven-setup/action.yml
 # Composite action bundling the steps shared by all Maven workflows:
-# checkout, Maven repository caching, and JDK setup.
+# checkout, JDK setup, and provisioning of the Solr archive used by the
+# solr-runner-maven-plugin.
 #
 # 'server-id' is optional: pass it only when the calling workflow needs
 # Maven to authenticate against a server (e.g. for deploy), which requires
@@ -8,7 +9,7 @@
 # step that actually runs Maven. Build-only workflows can omit it.
 
 name: Maven Setup
-description: Checkout, cache the Maven repository, and set up the JDK.
+description: Checkout, set up the JDK, and provide the Solr archive.
 
 inputs:
   java-version:
@@ -26,14 +27,6 @@ runs:
       with:
         persist-credentials: false
 
-    - name: Cache Maven repository
-      uses: actions/cache@v4
-      with:
-        path: ~/.m2/repository
-        key: maven-${{ runner.os }}-${{ hashFiles('**/pom.xml') }}
-        restore-keys: |
-          maven-${{ runner.os }}-
-
     - name: Set up JDK ${{ inputs.java-version }}
       uses: actions/setup-java@v4
       with:
@@ -42,3 +35,118 @@ runs:
         server-id: ${{ inputs.server-id != '' && inputs.server-id || 'unused' }}
         server-username: ${{ inputs.server-id != '' && 'MAVEN_USERNAME' || '' }}
         server-password: ${{ inputs.server-id != '' && 'MAVEN_PASSWORD' || '' }}
+
+    - name: Determine Solr version
+      id: solr
+      shell: bash
+      run: |
+        evaluate() {
+          mvn -B -q -N help:evaluate -Dexpression="$1" -DforceStdout 2>/dev/null || true
+        }
+        version=$(evaluate solrVersionString)
+        if [[ "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+          case "$version" in
+            [1-8].*) path="lucene/solr/$version/solr-$version.zip" ;;
+            *) path="solr/solr/$version/solr-$version.tgz" ;;
+          esac
+          echo "path=$path" >> "$GITHUB_OUTPUT"
+          echo "file=${path##*/}" >> "$GITHUB_OUTPUT"
+          mirror=$(evaluate solr.mirror.url)
+          if [[ "$mirror" == https://* ]]; then
+            echo "mirror=$mirror" >> "$GITHUB_OUTPUT"
+          fi
+          sha512=$(evaluate solr.sha512)
+          if [[ "$sha512" =~ ^[0-9a-f]{128}$ ]]; then
+            echo "sha512=$sha512" >> "$GITHUB_OUTPUT"
+          fi
+        fi
+
+    - name: Restore Solr archive
+      id: solr-cache
+      if: steps.solr.outputs.file != ''
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.m2/repository/${{ steps.solr.outputs.file }}
+        key: ${{ steps.solr.outputs.file }}
+
+    - name: Download Solr archive
+      id: solr-download
+      if: steps.solr.outputs.file != '' && steps.solr-cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        SOLR_PATH: ${{ steps.solr.outputs.path }}
+        SOLR_MIRROR: ${{ steps.solr.outputs.mirror }}
+        SOLR_SHA512: ${{ steps.solr.outputs.sha512 }}
+      run: |
+        file="${SOLR_PATH##*/}"
+        target="$HOME/.m2/repository/$file"
+        checksum="$SOLR_SHA512"
+        if [[ -z "$checksum" ]]; then
+          checksum=$(awk -v file="$file" '$2 == file {print $1}' "$GITHUB_ACTION_PATH/solr-checksums.txt")
+        fi
+        if [[ -z "$checksum" ]]; then
+          checksum=$(curl -fsSL --connect-timeout 10 --max-time 20 --retry 3 --retry-max-time 30 --retry-all-errors "https://archive.apache.org/dist/$SOLR_PATH.sha512" | awk '{print $1}' || true)
+        fi
+        if [[ ! "$checksum" =~ ^[0-9a-f]{128}$ ]]; then
+          echo "::warning::No SHA-512 checksum for $file, leaving the download to solr-runner"
+          exit 0
+        fi
+        verify() {
+          echo "$checksum  $1" | sha512sum -c --quiet --status
+        }
+        mirror="${SOLR_MIRROR%/}"
+        mirror="${mirror%/lucene/solr}"
+        urls=()
+        if [[ -n "$mirror" ]]; then
+          urls+=("$mirror/$SOLR_PATH")
+        fi
+        urls+=("https://archive.apache.org/dist/$SOLR_PATH")
+        mismatch=false
+        mkdir -p "$(dirname "$target")"
+        for url in "${urls[@]}"; do
+          rm -f "$target.part"
+          attempts=3
+          min_speed=50000
+          if [[ -n "$mirror" && "$url" == "$mirror/"* ]]; then
+            attempts=1
+            min_speed=200000
+          fi
+          for ((attempt = 1; attempt <= attempts; attempt++)); do
+            echo "Downloading $url (attempt $attempt)"
+            status=0
+            code=$(curl -fsSL -w '%{http_code}' --connect-timeout 10 --max-time 1800 --speed-limit "$min_speed" --speed-time 30 -C - -o "$target.part" "$url") || status=$?
+            if [[ "$status" == 0 ]]; then
+              if verify "$target.part"; then
+                mv "$target.part" "$target"
+                echo "saved=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              echo "Checksum mismatch for $url"
+              mismatch=true
+              rm -f "$target.part"
+              break
+            fi
+            if [[ "$code" == 404 || "$code" == 410 ]]; then
+              break
+            fi
+            if [[ "$code" == 416 ]]; then
+              rm -f "$target.part"
+            fi
+            if ((attempt < attempts)); then
+              sleep $((attempt * 10))
+            fi
+          done
+        done
+        rm -f "$target.part"
+        if [[ "$mismatch" == true ]]; then
+          echo "::error::Checksum mismatch for $file and no valid copy available"
+          exit 1
+        fi
+        echo "::warning::Could not download $file, leaving the download to solr-runner"
+
+    - name: Save Solr archive
+      if: steps.solr-download.outputs.saved == 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.m2/repository/${{ steps.solr.outputs.file }}
+        key: ${{ steps.solr.outputs.file }}
