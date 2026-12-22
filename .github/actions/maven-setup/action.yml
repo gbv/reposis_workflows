@@ -72,7 +72,10 @@ runs:
           [1-5].* | [7-8].*) path="lucene/solr/$SOLR_VERSION/solr-$SOLR_VERSION.tgz" ;;
           *) path="solr/solr/$SOLR_VERSION/solr-$SOLR_VERSION.tgz" ;;
         esac
-        checksum=$(curl -fsSL --retry 5 --retry-all-errors "https://archive.apache.org/dist/$path.sha512" | awk '{print $1}' || true)
+        checksum=$(awk -v file="solr-$SOLR_VERSION.tgz" '$2 == file {print $1}' "$GITHUB_ACTION_PATH/solr-checksums.txt")
+        if [[ -z "$checksum" ]]; then
+          checksum=$(curl -fsSL --connect-timeout 10 --retry 5 --retry-all-errors "https://archive.apache.org/dist/$path.sha512" | awk '{print $1}' || true)
+        fi
         if [[ ! "$checksum" =~ ^[0-9a-f]{128}$ ]]; then
           echo "::error::Could not get SHA-512 checksum for Solr $SOLR_VERSION"
           exit 1
@@ -91,10 +94,14 @@ runs:
         mkdir -p "$(dirname "$target")"
         for url in "${urls[@]}"; do
           rm -f "$target" "$target.part"
-          for attempt in 1 2 3; do
+          attempts=3
+          if [[ -n "$SOLR_MIRROR" && "$url" == "${SOLR_MIRROR%/}/"* ]]; then
+            attempts=1
+          fi
+          for ((attempt = 1; attempt <= attempts; attempt++)); do
             echo "Downloading $url (attempt $attempt)"
             status=0
-            code=$(curl -fsSL -w '%{http_code}' --speed-limit 10000 --speed-time 60 -C - -o "$target.part" "$url") || status=$?
+            code=$(curl -fsSL -w '%{http_code}' --connect-timeout 10 --speed-limit 10000 --speed-time 30 -C - -o "$target.part" "$url") || status=$?
             if [[ "$status" == 0 ]]; then
               if verify "$target.part"; then
                 mv "$target.part" "$target"
@@ -110,7 +117,9 @@ runs:
             if [[ "$code" == 416 ]]; then
               rm -f "$target.part"
             fi
-            sleep $((attempt * 10))
+            if ((attempt < attempts)); then
+              sleep $((attempt * 10))
+            fi
           done
         done
         rm -f "$target.part"
