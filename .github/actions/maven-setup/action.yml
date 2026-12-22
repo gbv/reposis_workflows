@@ -45,7 +45,12 @@ runs:
         }
         version=$(evaluate solrVersionString)
         if [[ "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          case "$version" in
+            [1-8].*) path="lucene/solr/$version/solr-$version.zip" ;;
+            *) path="solr/solr/$version/solr-$version.tgz" ;;
+          esac
+          echo "path=$path" >> "$GITHUB_OUTPUT"
+          echo "file=${path##*/}" >> "$GITHUB_OUTPUT"
           mirror=$(evaluate solr.mirror.url)
           if [[ "$mirror" == https://* ]]; then
             echo "mirror=$mirror" >> "$GITHUB_OUTPUT"
@@ -54,48 +59,45 @@ runs:
 
     - name: Restore Solr archive
       id: solr-cache
-      if: steps.solr.outputs.version != ''
+      if: steps.solr.outputs.file != ''
       uses: actions/cache/restore@v4
       with:
-        path: ~/.m2/repository/solr-${{ steps.solr.outputs.version }}.tgz
-        key: solr-${{ steps.solr.outputs.version }}
+        path: ~/.m2/repository/${{ steps.solr.outputs.file }}
+        key: ${{ steps.solr.outputs.file }}
 
     - name: Download Solr archive
-      if: steps.solr.outputs.version != '' && steps.solr-cache.outputs.cache-hit != 'true'
+      id: solr-download
+      if: steps.solr.outputs.file != '' && steps.solr-cache.outputs.cache-hit != 'true'
       shell: bash
       env:
-        SOLR_VERSION: ${{ steps.solr.outputs.version }}
+        SOLR_PATH: ${{ steps.solr.outputs.path }}
         SOLR_MIRROR: ${{ steps.solr.outputs.mirror }}
       run: |
-        target="$HOME/.m2/repository/solr-$SOLR_VERSION.tgz"
-        case "$SOLR_VERSION" in
-          [1-5].* | [7-8].*) path="lucene/solr/$SOLR_VERSION/solr-$SOLR_VERSION.tgz" ;;
-          *) path="solr/solr/$SOLR_VERSION/solr-$SOLR_VERSION.tgz" ;;
-        esac
-        checksum=$(awk -v file="solr-$SOLR_VERSION.tgz" '$2 == file {print $1}' "$GITHUB_ACTION_PATH/solr-checksums.txt")
+        file="${SOLR_PATH##*/}"
+        target="$HOME/.m2/repository/$file"
+        checksum=$(awk -v file="$file" '$2 == file {print $1}' "$GITHUB_ACTION_PATH/solr-checksums.txt")
         if [[ -z "$checksum" ]]; then
-          checksum=$(curl -fsSL --connect-timeout 10 --retry 5 --retry-all-errors "https://archive.apache.org/dist/$path.sha512" | awk '{print $1}' || true)
+          checksum=$(curl -fsSL --connect-timeout 10 --max-time 20 --retry 3 --retry-max-time 30 --retry-all-errors "https://archive.apache.org/dist/$SOLR_PATH.sha512" | awk '{print $1}' || true)
         fi
         if [[ ! "$checksum" =~ ^[0-9a-f]{128}$ ]]; then
-          echo "::error::Could not get SHA-512 checksum for Solr $SOLR_VERSION"
-          exit 1
+          echo "::warning::No SHA-512 checksum for $file, leaving the download to solr-runner"
+          exit 0
         fi
         verify() {
           echo "$checksum  $1" | sha512sum -c --quiet --status
         }
-        if [[ -f "$target" ]] && verify "$target"; then
-          exit 0
-        fi
+        mirror="${SOLR_MIRROR%/}"
+        mirror="${mirror%/lucene/solr}"
         urls=()
-        if [[ -n "$SOLR_MIRROR" ]]; then
-          urls+=("${SOLR_MIRROR%/}/$path")
+        if [[ -n "$mirror" ]]; then
+          urls+=("$mirror/$SOLR_PATH")
         fi
-        urls+=("https://archive.apache.org/dist/$path")
+        urls+=("https://archive.apache.org/dist/$SOLR_PATH")
         mkdir -p "$(dirname "$target")"
         for url in "${urls[@]}"; do
-          rm -f "$target" "$target.part"
+          rm -f "$target.part"
           attempts=3
-          if [[ -n "$SOLR_MIRROR" && "$url" == "${SOLR_MIRROR%/}/"* ]]; then
+          if [[ -n "$mirror" && "$url" == "$mirror/"* ]]; then
             attempts=1
           fi
           for ((attempt = 1; attempt <= attempts; attempt++)); do
@@ -105,6 +107,7 @@ runs:
             if [[ "$status" == 0 ]]; then
               if verify "$target.part"; then
                 mv "$target.part" "$target"
+                echo "saved=true" >> "$GITHUB_OUTPUT"
                 exit 0
               fi
               echo "Checksum mismatch for $url"
@@ -123,12 +126,11 @@ runs:
           done
         done
         rm -f "$target.part"
-        echo "::error::Could not download Solr $SOLR_VERSION"
-        exit 1
+        echo "::warning::Could not download $file, leaving the download to solr-runner"
 
     - name: Save Solr archive
-      if: steps.solr.outputs.version != '' && steps.solr-cache.outputs.cache-hit != 'true'
+      if: steps.solr-download.outputs.saved == 'true'
       uses: actions/cache/save@v4
       with:
-        path: ~/.m2/repository/solr-${{ steps.solr.outputs.version }}.tgz
-        key: solr-${{ steps.solr.outputs.version }}
+        path: ~/.m2/repository/${{ steps.solr.outputs.file }}
+        key: ${{ steps.solr.outputs.file }}
