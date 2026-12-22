@@ -101,17 +101,20 @@ runs:
           urls+=("$mirror/$SOLR_PATH")
         fi
         urls+=("https://archive.apache.org/dist/$SOLR_PATH")
+        mismatch=false
         mkdir -p "$(dirname "$target")"
         for url in "${urls[@]}"; do
           rm -f "$target.part"
           attempts=3
+          min_speed=50000
           if [[ -n "$mirror" && "$url" == "$mirror/"* ]]; then
             attempts=1
+            min_speed=200000
           fi
           for ((attempt = 1; attempt <= attempts; attempt++)); do
             echo "Downloading $url (attempt $attempt)"
             status=0
-            code=$(curl -fsSL -w '%{http_code}' --connect-timeout 10 --speed-limit 10000 --speed-time 30 -C - -o "$target.part" "$url") || status=$?
+            code=$(curl -fsSL -w '%{http_code}' --connect-timeout 10 --max-time 1800 --speed-limit "$min_speed" --speed-time 30 -C - -o "$target.part" "$url") || status=$?
             if [[ "$status" == 0 ]]; then
               if verify "$target.part"; then
                 mv "$target.part" "$target"
@@ -119,6 +122,7 @@ runs:
                 exit 0
               fi
               echo "Checksum mismatch for $url"
+              mismatch=true
               rm -f "$target.part"
               break
             fi
@@ -134,6 +138,10 @@ runs:
           done
         done
         rm -f "$target.part"
+        if [[ "$mismatch" == true ]]; then
+          echo "::error::Checksum mismatch for $file and no valid copy available"
+          exit 1
+        fi
         echo "::warning::Could not download $file, leaving the download to solr-runner"
 
     - name: Save Solr archive
